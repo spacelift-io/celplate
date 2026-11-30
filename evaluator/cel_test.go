@@ -153,3 +153,35 @@ func TestCEL_Evaluate(t *testing.T) {
 		})
 	}
 }
+
+func TestCEL_EvaluateValue(t *testing.T) {
+	tests := []struct {
+		name        string
+		expression  string
+		want        any
+		errContains string
+	}{
+		{name: "string", expression: `input.foo`, want: "bar"},
+		{name: "int", expression: `context.signed + 1`, want: int64(3)},
+		{name: "list", expression: `"a,b".split(",")`, want: []any{"a", "b"}},
+		{name: "list from data", expression: `complex.slice`, want: []any{int64(1), int64(2)}},
+		{name: "map literal", expression: `{'a': 1, 'b': ['x']}`, want: map[any]any{"a": int64(1), "b": []any{"x"}}},
+		{name: "map from data", expression: `complex.intmap`, want: map[any]any{1: 2}},
+		{name: "compilation error", expression: `unknown.var`, errContains: "undeclared reference to 'unknown'"},
+		{name: "evaluation error", expression: `input.missing`, errContains: "no such key: missing"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := newTestCEL(t).EvaluateValue(tt.expression)
+			if tt.errContains != "" {
+				assert.ErrorContains(t, err, tt.errContains)
+				assert.Nil(t, result)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, result)
+		})
+	}
+}

@@ -3,18 +3,13 @@ package celplate
 import (
 	"bytes"
 	"fmt"
+	"strings"
 
 	"github.com/spacelift-io/celplate/source"
 )
 
+// Scanner transforms text by evaluating the expressions nested inside it.
 type Scanner struct {
-	currentExpression      *bytes.Buffer
-	currentExpressionStart source.Location
-	output                 *bytes.Buffer
-
-	state    scannerState
-	location *source.Location
-
 	evaluator Evaluator
 }
 
@@ -25,13 +20,33 @@ type Evaluator interface {
 	Evaluate(expression string) (string, error)
 }
 
+// Segment is a part of the input: either text that is copied as is, or an expression.
+type Segment struct {
+	// Text is the text of the segment. For an expression it is the expression
+	// without the surrounding "${{" and "}}".
+	Text string
+
+	// Expression tells whether the segment is an expression.
+	Expression bool
+
+	// Start is the location of the first character of the segment, which is
+	// the "$" for an expression.
+	Start source.Location
+
+	// End is the location of the last character of the segment, which is the
+	// last "}" for an expression.
+	End source.Location
+}
+
 type scannerState int
 
 const (
 	dollarChar = '$'
 	openChar   = '{'
 	closeChar  = '}'
+)
 
+const (
 	ssDefault scannerState = iota
 	ssDollar
 	ssOpenChar
@@ -41,158 +56,209 @@ const (
 
 // NewScanner returns a new generic `Scanner` object.
 func NewScanner(evaluator Evaluator) *Scanner {
-	return &Scanner{
-		currentExpression: bytes.NewBuffer(nil),
-		output:            bytes.NewBuffer(nil),
-		state:             ssDefault,
-		evaluator:         evaluator,
-		location:          source.Start(),
-	}
+	return &Scanner{evaluator: evaluator}
 }
 
 // Transform will transform a given byte slice by using the evaluator.
 // It will continue even if it encounters an error gathering all
 // errors and returning at the end of input.
 func (s *Scanner) Transform(input []byte) ([]byte, error) {
-	errs := &source.Errors{}
-	lines := bytes.Split(input, []byte("\n"))
+	var output bytes.Buffer
 
-	for ix, line := range lines {
-		// If the line starts with a comment, we don't want to evaluate it.
-		// We currently only support comments starting with a hash (#).
-		trimmedLine := bytes.TrimSpace(line)
-		if bytes.HasPrefix(trimmedLine, []byte("#")) {
-			s.output.Write(line)
-			if ix != len(lines)-1 {
-				s.output.Write([]byte("\n"))
-				// Increment the line if it's a comment since we're skipping line evaluation
-				// This is to keep the line location correct
-				s.location.Advance('\n')
-			}
-			continue
+	errs := scan(input, func(segment Segment) error {
+		if !segment.Expression {
+			output.WriteString(segment.Text)
+			return nil
 		}
 
-		for _, char := range string(line) {
-			if err := s.consumeWithError(char); err != nil {
-				errs.Push(err)
-			}
+		result, err := s.evaluator.Evaluate(segment.Text)
+		if err != nil {
+			return &source.Error{Location: segment.End, Message: err.Error()}
 		}
 
-		if ix != len(lines)-1 {
-			if err := s.consumeWithError('\n'); err != nil {
-				errs.Push(err)
-			}
-		}
-	}
-
-	if s.state != ssDefault {
-		errs.Push(&source.Error{
-			Location: *s.location,
-			Message:  "unexpected end of input",
-		})
-	}
+		output.WriteString(result)
+		return nil
+	})
 
 	if err := errs.ErrorOrNil(); err != nil {
 		return nil, err
 	}
-	return s.output.Bytes(), nil
+	return output.Bytes(), nil
 }
 
-func (s *Scanner) consumeWithError(char rune) error {
-	defer func() { s.location.Advance(char) }()
+// Segments splits the input into text and expressions, following the same
+// rules as Transform.
+func Segments(input []byte) ([]Segment, error) {
+	var segments []Segment
 
-	err := s.consume(char)
-	if err != nil {
-		s.state = ssDefault
-		s.currentExpression.Reset()
+	errs := scan(input, func(segment Segment) error {
+		segments = append(segments, segment)
+		return nil
+	})
+
+	if err := errs.ErrorOrNil(); err != nil {
+		return nil, err
+	}
+	return segments, nil
+}
+
+// scan splits the input into segments and passes them to emit in order.
+// It continues after an error, gathering all of them.
+func scan(input []byte, emit func(Segment) error) *source.Errors {
+	l := &lexer{emit: emit, errs: &source.Errors{}, location: *source.Start()}
+
+	for _, line := range bytes.SplitAfter(input, []byte("\n")) {
+		// If the line starts with a comment, we don't want to evaluate it.
+		// We currently only support comments starting with a hash (#).
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("#")) {
+			l.comment(string(line))
+			continue
+		}
+
+		for _, char := range string(line) {
+			l.consume(char)
+		}
 	}
 
-	return err
+	l.finish()
+
+	return l.errs
 }
 
-func (s *Scanner) consume(char rune) error {
-	switch s.state {
+type lexer struct {
+	emit     func(Segment) error
+	errs     *source.Errors
+	location source.Location
+	state    scannerState
+
+	text      strings.Builder
+	textStart source.Location
+	textEnd   source.Location
+
+	expression      strings.Builder
+	expressionStart source.Location
+	cel             celLexer
+}
+
+func (l *lexer) consume(char rune) {
+	at := l.location
+	defer l.location.Advance(char)
+
+	switch l.state {
 	case ssDefault:
-		return s.onDefault(char)
+		if char == dollarChar {
+			l.state = ssDollar
+			l.expressionStart = at
+			return
+		}
+		l.writeText(at, char)
+
 	case ssDollar:
-		return s.onDollar(char)
+		if char == openChar {
+			l.state = ssOpenChar
+			return
+		}
+		l.state = ssDefault
+		l.writeText(l.expressionStart, dollarChar)
+		l.writeText(at, char)
+
 	case ssOpenChar:
-		return s.onWaitOpen(char)
+		if char == openChar {
+			l.state = ssExpression
+			l.cel = celLexer{}
+			l.flushText()
+			return
+		}
+		l.state = ssDefault
+		l.writeText(l.expressionStart, dollarChar)
+		l.writeText(l.expressionStart, openChar)
+		l.writeText(at, char)
+
 	case ssExpression:
-		return s.onExpression(char)
+		if l.cel.closes(char) {
+			l.state = ssCloseChar
+			return
+		}
+		l.expression.WriteRune(char)
+
 	case ssCloseChar:
-		return s.onWaitClose(char)
-	}
+		l.state = ssDefault
+		defer l.expression.Reset()
 
-	return fmt.Errorf("impossible to handle state %q", s.state)
-}
-
-func (s *Scanner) onDefault(char rune) (err error) {
-	if char == dollarChar {
-		s.state = ssDollar
-		s.currentExpressionStart = *s.location
-		return
-	}
-
-	_, err = s.output.WriteRune(char)
-	return
-}
-
-func (s *Scanner) onDollar(char rune) (err error) {
-	if char == openChar {
-		s.state = ssOpenChar
-		return
-	}
-
-	s.state = ssDefault
-	_, err = s.output.Write([]byte{dollarChar, byte(char)})
-
-	return
-}
-
-func (s *Scanner) onWaitOpen(char rune) (err error) {
-	if char == openChar {
-		s.state = ssExpression
-		return
-	}
-
-	s.state = ssDefault
-	_, err = s.output.Write([]byte{dollarChar, openChar, byte(char)})
-
-	return
-}
-
-func (s *Scanner) onExpression(char rune) (err error) {
-	if char == closeChar {
-		s.state = ssCloseChar
-		return
-	}
-
-	_, err = s.currentExpression.WriteRune(char)
-
-	return
-}
-
-func (s *Scanner) onWaitClose(char rune) (err error) {
-	if char != closeChar {
-		return &source.Error{
-			Location: *s.location,
-			Message:  fmt.Sprintf("unexpected character %q, expected %q", char, closeChar),
+		if char != closeChar {
+			l.errs.Push(&source.Error{
+				Location: at,
+				Message:  fmt.Sprintf("unexpected character %q, expected %q", char, closeChar),
+			})
+			return
 		}
-	}
 
-	var out string
-	if out, err = s.evaluator.Evaluate(s.currentExpression.String()); err != nil {
-		return &source.Error{
-			Location: *s.location,
-			Message:  err.Error(),
+		l.push(Segment{
+			Text:       l.expression.String(),
+			Expression: true,
+			Start:      l.expressionStart,
+			End:        at,
+		})
+	}
+}
+
+// comment copies a comment line as is.
+func (l *lexer) comment(line string) {
+	if l.state == ssDefault {
+		for _, char := range line {
+			l.writeText(l.location, char)
+			l.location.Advance(char)
 		}
+		return
 	}
 
-	s.state = ssDefault
-	s.currentExpression.Reset()
+	// A comment line inside an expression is not part of it: it is copied in
+	// front of the expression's result.
+	start, end := l.location, l.location
+	for _, char := range line {
+		end = l.location
+		l.location.Advance(char)
+	}
+	l.push(Segment{Text: line, Start: start, End: end})
+}
 
-	_, err = s.output.WriteString(out)
+func (l *lexer) finish() {
+	switch l.state {
+	case ssDollar:
+		l.writeText(l.expressionStart, dollarChar)
+	case ssOpenChar:
+		l.writeText(l.expressionStart, dollarChar)
+		l.writeText(l.expressionStart, openChar)
+	case ssExpression, ssCloseChar:
+		l.errs.Push(&source.Error{
+			Location: l.location,
+			Message:  "unexpected end of input",
+		})
+	}
 
-	return
+	l.flushText()
+}
+
+func (l *lexer) writeText(at source.Location, char rune) {
+	if l.text.Len() == 0 {
+		l.textStart = at
+	}
+	l.textEnd = at
+	l.text.WriteRune(char)
+}
+
+func (l *lexer) flushText() {
+	if l.text.Len() == 0 {
+		return
+	}
+
+	text := l.text.String()
+	l.text.Reset()
+	l.push(Segment{Text: text, Start: l.textStart, End: l.textEnd})
+}
+
+func (l *lexer) push(segment Segment) {
+	if err := l.emit(segment); err != nil {
+		l.errs.Push(err)
+	}
 }

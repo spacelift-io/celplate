@@ -53,6 +53,35 @@ func NewCEL(data map[string]map[string]any) (*CEL, error) {
 //
 // It expects the final value to be one of types: "string", "int", "uint", "double", "bool".
 func (e *CEL) Evaluate(expression string) (string, error) {
+	out, err := e.eval(expression)
+	if err != nil {
+		return "", err
+	}
+
+	return e.attemptConversionToString(out)
+}
+
+// EvaluateValue evaluates the given expression using Google CEL, and returns
+// its result as a Go value, plus an error, if any.
+//
+// A list becomes []any and a map becomes map[any]any, with CEL values in them
+// converted to Go values. Data the evaluator was created with that already is
+// []any or map[any]any is returned as it is.
+func (e *CEL) EvaluateValue(expression string) (any, error) {
+	out, err := e.eval(expression)
+	if err != nil {
+		return nil, err
+	}
+
+	value, err := out.ConvertToNative(reflect.TypeFor[any]())
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert value of type %s: %w", out.Type().TypeName(), err)
+	}
+
+	return value, nil
+}
+
+func (e *CEL) eval(expression string) (ref.Val, error) {
 	ast, iss := e.env.Compile(expression)
 
 	if errors := iss.Errors(); len(errors) > 0 {
@@ -68,20 +97,20 @@ func (e *CEL) Evaluate(expression string) (string, error) {
 			})
 		}
 
-		return "", sourceErrors.ErrorOrNil()
+		return nil, sourceErrors.ErrorOrNil()
 	}
 
 	program, err := e.env.Program(ast)
 	if err != nil {
-		return "", fmt.Errorf("failed to create expression evaluator %w", err)
+		return nil, fmt.Errorf("failed to create expression evaluator %w", err)
 	}
 
 	out, _, err := program.Eval(e.vars)
 	if err != nil {
-		return "", fmt.Errorf("failed to evaluate expression: %w", err)
+		return nil, fmt.Errorf("failed to evaluate expression: %w", err)
 	}
 
-	return e.attemptConversionToString(out)
+	return out, nil
 }
 
 // attemptConversionToString tries to convert the outcome of the expression to a string.
