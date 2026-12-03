@@ -8,6 +8,7 @@ import (
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/ext"
 
 	"github.com/spacelift-io/celplate/source"
@@ -15,6 +16,7 @@ import (
 
 var anyListType = reflect.TypeOf([]any{})
 var anyMapType = reflect.TypeOf(map[any]any{})
+var anyType = reflect.TypeFor[any]()
 
 // CEL is an implementation of Evaluator that uses CEL expressions.
 type CEL struct {
@@ -53,6 +55,93 @@ func NewCEL(data map[string]map[string]any) (*CEL, error) {
 //
 // It expects the final value to be one of types: "string", "int", "uint", "double", "bool".
 func (e *CEL) Evaluate(expression string) (string, error) {
+	out, err := e.eval(expression)
+	if err != nil {
+		return "", err
+	}
+
+	return e.attemptConversionToString(out)
+}
+
+// EvaluateValue evaluates the given expression using Google CEL, and returns its result as a Go value
+func (e *CEL) EvaluateValue(expression string) (any, error) {
+	out, err := e.eval(expression)
+	if err != nil {
+		return nil, err
+	}
+
+	return e.toNative(out)
+}
+
+func (e *CEL) toNative(value ref.Val) (any, error) {
+	switch value.Type() {
+	case types.NullType:
+		return nil, nil
+
+	case types.ListType:
+		list := value.(traits.Lister)
+		size := int(list.Size().(types.Int))
+
+		out := make([]any, 0, size)
+		for i := range size {
+			item, err := e.toNative(list.Get(types.Int(i)))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, item)
+		}
+		return out, nil
+
+	case types.MapType:
+		out := make(map[any]any)
+
+		set := func(key, value ref.Val) error {
+			nativeKey, err := e.toNative(key)
+			if err != nil {
+				return err
+			}
+			if nativeKey != nil && !reflect.TypeOf(nativeKey).Comparable() {
+				return fmt.Errorf("unsupported map key of type %s", key.Type().TypeName())
+			}
+			nativeValue, err := e.toNative(value)
+			if err != nil {
+				return err
+			}
+			out[nativeKey] = nativeValue
+			return nil
+		}
+
+		// A map backed by a Go map is read directly - looking its keys up by
+		// their CEL values fails when the Go key type differs, e.g. int vs int64.
+		if native := reflect.ValueOf(value.Value()); native.Kind() == reflect.Map {
+			adapter := e.env.CELTypeAdapter()
+			for it := native.MapRange(); it.Next(); {
+				if err := set(adapter.NativeToValue(it.Key().Interface()), adapter.NativeToValue(it.Value().Interface())); err != nil {
+					return nil, err
+				}
+			}
+			return out, nil
+		}
+
+		mapper := value.(traits.Mapper)
+		for it := mapper.Iterator(); it.HasNext() == types.True; {
+			key := it.Next()
+			if err := set(key, mapper.Get(key)); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+
+	default:
+		native, err := value.ConvertToNative(anyType)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert value of type %s: %w", value.Type().TypeName(), err)
+		}
+		return native, nil
+	}
+}
+
+func (e *CEL) eval(expression string) (ref.Val, error) {
 	ast, iss := e.env.Compile(expression)
 
 	if errors := iss.Errors(); len(errors) > 0 {
@@ -68,20 +157,20 @@ func (e *CEL) Evaluate(expression string) (string, error) {
 			})
 		}
 
-		return "", sourceErrors.ErrorOrNil()
+		return nil, sourceErrors.ErrorOrNil()
 	}
 
 	program, err := e.env.Program(ast)
 	if err != nil {
-		return "", fmt.Errorf("failed to create expression evaluator %w", err)
+		return nil, fmt.Errorf("failed to create expression evaluator %w", err)
 	}
 
 	out, _, err := program.Eval(e.vars)
 	if err != nil {
-		return "", fmt.Errorf("failed to evaluate expression: %w", err)
+		return nil, fmt.Errorf("failed to evaluate expression: %w", err)
 	}
 
-	return e.attemptConversionToString(out)
+	return out, nil
 }
 
 // attemptConversionToString tries to convert the outcome of the expression to a string.

@@ -12,7 +12,17 @@ which has to be evaluated and must end with `}}`, example:
 ${{ inputs.serial }}
 ```
 
+An expression may contain braces and string literals with any characters in them, so it ends
+at the first `}}` that is outside of braces and string literals:
+
+``` yaml
+${{ {'a': {'b': '}}'}}.a.b }}
+```
+
 Too see the library in action, checkout the [end to end test](e2e) for it.
+
+`Segments` splits a text into text and expressions using the same rules, without evaluating anything,
+and the CEL evaluator's `EvaluateValue` returns the result of an expression as a Go value instead of a string.
 
 **Note that the current implementation does not support escaping the special input block.**
 
