@@ -96,18 +96,10 @@ func ToSegments(input []byte) ([]Segment, error) {
 func scan(input []byte, emit func(Segment) error) *source.Errors {
 	l := &lexer{emit: emit, errs: &source.Errors{}, location: *source.Start()}
 
-	for _, line := range bytes.SplitAfter(input, []byte("\n")) {
-		isInString := l.state == ssExpression && l.cel.quote != 0
-		if !isInString && bytes.HasPrefix(bytes.TrimSpace(line), []byte("#")) {
-			l.comment(string(line))
-			continue
-		}
-
-		for len(line) > 0 {
-			char, size := utf8.DecodeRune(line)
-			l.consume(char, string(line[:size]))
-			line = line[size:]
-		}
+	for rest := input; len(rest) > 0; {
+		char, size := utf8.DecodeRune(rest)
+		l.consume(char, string(rest[:size]))
+		rest = rest[size:]
 	}
 
 	l.finish()
@@ -206,30 +198,6 @@ func (l *lexer) onDefault(at source.Location, char rune, raw string) {
 		return
 	}
 	l.writeText(at, raw)
-}
-
-// comment copies a comment line as is.
-func (l *lexer) comment(line string) {
-	start, end := l.location, l.location
-	for rest := line; len(rest) > 0; {
-		char, size := utf8.DecodeRuneInString(rest)
-		end = l.location
-		l.location.AdvanceBy(char, size)
-		rest = rest[size:]
-	}
-
-	if l.state == ssDefault {
-		if l.text.Len() == 0 {
-			l.textStart = start
-		}
-		l.textEnd = end
-		l.text.WriteString(line)
-		return
-	}
-
-	// A comment line inside an expression is not part of it: it is copied in
-	// front of the expression's result.
-	l.push(Segment{RawText: line, Start: start, End: end})
 }
 
 func (l *lexer) finish() {

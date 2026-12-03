@@ -132,11 +132,11 @@ func TestScanner_Transform_InvalidUTF8InText(t *testing.T) {
 	assert.Equal(t, "caf\xe9 $\xff ${\xfe < x >", string(output))
 }
 
-func TestScanner_Transform_CommentLineInsideExpression(t *testing.T) {
-	output, err := celplate.NewScanner(echoEvaluator{}).Transform([]byte("a ${{ x +\n  # comment\n y }}"))
+func TestScanner_Transform_HashLineInsideExpression(t *testing.T) {
+	output, err := celplate.NewScanner(echoEvaluator{}).Transform([]byte("a ${{ x +\n  # not a comment\n y }}"))
 
 	require.NoError(t, err)
-	assert.Equal(t, "a   # comment\n< x +\n y >", string(output))
+	assert.Equal(t, "a < x +\n  # not a comment\n y >", string(output))
 }
 
 func TestScanner_Transform_Reusable(t *testing.T) {
@@ -224,4 +224,11 @@ func TestSegments_Error(t *testing.T) {
 
 	assert.EqualError(t, err, "line 1, column 8: unexpected character '!', expected '}'")
 	assert.Nil(t, segments)
+}
+
+func TestScanner_Transform_LinesStartingWithHashAreEvaluated(t *testing.T) {
+	output, err := celplate.NewScanner(echoEvaluator{}).Transform([]byte("#${{ a }}\n  # ${{ b }}\nc"))
+
+	require.NoError(t, err)
+	assert.Equal(t, "#< a >\n  # < b >\nc", string(output))
 }

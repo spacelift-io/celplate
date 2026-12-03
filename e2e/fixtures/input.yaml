@@ -1,7 +1,7 @@
 version: "1"
 
 test:
-  # should not be evaluated ${{ inputs.notExisting }}
+  # evaluated in comments too: ${{ inputs.region }}
   id: ${{ string(inputs.id) }}
   serial: ${{ inputs.serial }}
   name: ${{ inputs.environment }} in ${{ inputs.region }}

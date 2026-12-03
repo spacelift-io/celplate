@@ -1,7 +1,7 @@
 version: "1"
 
 test:
-  # should not be evaluated ${{ inputs.notExisting }}
+  # evaluated in comments too: us-east-1
   id: 1
   serial: 111111111111
   name: production in us-east-1
